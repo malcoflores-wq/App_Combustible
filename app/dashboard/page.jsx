@@ -16,6 +16,7 @@ const EMPTY_FORM = {
   capacidad_max: '',
   lugar: '',
   horometro: '',
+  comentarios: ''
 }
 
 function Badge({ tipo }) {
@@ -44,6 +45,10 @@ export default function DashboardPage() {
   const [deletingId, setDeletingId] = useState(null)
   const [selectedRecarga, setSelectedRecarga] = useState(null)
   const familiasUnicas = [...new Set(equipos.map(eq => eq.familia))].sort();
+  const [ultimoHorometro, setUltimoHorometro] = useState(0)
+  const [autonomiaEquipo, setAutonomiaEquipo] = useState(0)
+
+
 
   const equiposFiltrados = form.familia
     ? equipos.filter(eq => eq.familia === form.familia)
@@ -60,7 +65,7 @@ export default function DashboardPage() {
     hoy.setHours(0, 0, 0, 0)
     const { data } = await supabase
       .from('recargas')
-      .select('*')
+      .select(`*,equipos (familia)`)
       .gte('fecha_hora', hoy.toISOString())
       .order('fecha_hora', { ascending: false })
     setRecargas(data || [])
@@ -81,8 +86,24 @@ export default function DashboardPage() {
   }, [usuario, fetchRecargas])
 
   // Auto-fill tipo y capacidad al seleccionar equipo
-  function handleEquipoChange(codigo) {
+  async function handleEquipoChange(codigo) {
     const eq = equipos.find(e => e.codigo === codigo)
+    // 1. Guardamos la autonomía del equipo seleccionado
+    setAutonomiaEquipo(eq?.horas_autonomia || 0)
+
+    // 2. Buscamos el último horómetro registrado para este equipo
+    const { data, error } = await supabase
+      .from('recargas')
+      .select('horometro')
+      .eq('equipo_codigo', codigo)
+      .order('fecha_hora', { ascending: false })
+      .limit(1)
+
+    if (data && data.length > 0) {
+      setUltimoHorometro(data[0].horometro)
+    } else {
+      setUltimoHorometro(0) // Si es la primera recarga
+    }
     setForm(f => ({
       ...f,
       equipo_codigo: codigo,
@@ -104,6 +125,7 @@ export default function DashboardPage() {
       capacidad_max: parseFloat(form.capacidad_max),
       lugar: form.lugar,
       horometro: parseFloat(form.horometro),
+      comentarios: form.comentarios || null,
     }
     const { error } = await supabase.from('recargas').insert([payload])
     if (!error) {
@@ -130,6 +152,13 @@ export default function DashboardPage() {
   }
 
   if (!usuario) return null
+
+  const diferenciaHorometro = form.horometro ? (parseFloat(form.horometro) - ultimoHorometro) : 0;
+  const esMenorAlAnterior = form.horometro && ultimoHorometro > 0 && diferenciaHorometro < 0;
+  const superaAutonomia = autonomiaEquipo > 0 && diferenciaHorometro > autonomiaEquipo;
+  const bloqueoPorAutonomia = superaAutonomia && !form.comentarios; // Bloquea si supera autonomía Y no hay comentario
+
+
 
   return (
     <div className="min-h-screen bg-slate-950">
@@ -259,17 +288,44 @@ export default function DashboardPage() {
                   </select>
                 </div>
 
-                <div className="sm:col-span-2 lg:col-span-3">
+                <div>
                   <label className="block text-xs text-slate-400 mb-1">Horómetro *</label>
-                  <input className="input-base max-w-xs" required type="number" min="0" step="0.1"
-                    placeholder="Ej: 4523.5"
+                  <input
+                    className={`input-base ${esMenorAlAnterior ? 'border-red-500 text-red-400' : superaAutonomia ? 'border-amber-500 text-amber-400' : ''}`}
+                    required type="number" step="0.1"
                     value={form.horometro}
-                    onChange={e => setForm(f => ({ ...f, horometro: e.target.value }))} />
+                    onChange={e => setForm(f => ({ ...f, horometro: e.target.value }))}
+                  />
+
+                  {/* Mensajes de validación */}
+                  {ultimoHorometro > 0 && (
+                    <p className="text-[10px] mt-1 text-slate-500">Último: {ultimoHorometro}</p>
+                  )}
+                  {esMenorAlAnterior && (
+                    <p className="text-[10px] mt-1 text-red-400 font-medium">⚠️ No puede ser menor al anterior</p>
+                  )}
+                  {superaAutonomia && (
+                    <p className="text-[10px] mt-1 text-amber-400 font-medium">
+                      ⚠️ Supera autonomía ({autonomiaEquipo}h). Justifique en comentarios.
+                    </p>
+                  )}
                 </div>
+
+                {/* SECCIÓN DE COMENTARIOS */}
+                <div className="sm:col-span-2 lg:col-span-3">
+                  <label className="block text-xs text-slate-400 mb-1">Observaciones / Comentarios</label>
+                  <textarea
+                    className="input-base w-full h-20 py-2 resize-none"
+                    placeholder="Ej: El equipo presenta un ruido extraño en el motor..."
+                    value={form.comentarios}
+                    onChange={e => setForm(f => ({ ...f, comentarios: e.target.value }))}
+                  />
+                </div>
+
               </div>
 
               <div className="flex gap-3 pt-2 border-t border-slate-700/50">
-                <button type="submit" disabled={saving} className="btn-primary">
+                <button type="submit" disabled={saving || esMenorAlAnterior || bloqueoPorAutonomia || !form.equipo_codigo} className="btn-primary">
                   {saving ? 'Guardando...' : 'Guardar recarga'}
                 </button>
                 <button type="button" className="btn-secondary"
@@ -299,6 +355,8 @@ export default function DashboardPage() {
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-6 gap-y-2 text-sm">
               {[
                 ['Equipo', selectedRecarga.equipo_codigo],
+                /*Usamos el objeto 'equipos' que viene de la consulta relacionada*/
+                ['Familia', selectedRecarga.equipos?.familia || '—'],
                 ['Combustible', selectedRecarga.tipo_combustible],
                 ['Capacidad', `${selectedRecarga.capacidad_max} gal`],
                 ['Lugar', selectedRecarga.lugar],
@@ -307,6 +365,7 @@ export default function DashboardPage() {
                 ['Supervisor', selectedRecarga.supervisor],
                 ['Operador', selectedRecarga.operador],
                 ['Fecha/hora', new Date(selectedRecarga.fecha_hora).toLocaleString('es-PE')],
+                ['Comentarios', selectedRecarga.comentarios || 'Sin observaciones'],
               ].map(([k, v]) => (
                 <div key={k}>
                   <p className="text-xs text-slate-500">{k}</p>
